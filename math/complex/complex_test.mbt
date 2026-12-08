@@ -155,6 +155,109 @@ test "basic arithmetic, equality, debug, show, and promoted methods" {
 }
 
 ///|
+test "multiplication recovers finite components after intermediate overflow" {
+  let cases : ReadOnlyArray[
+    (@complex.Complex, @complex.Complex, @complex.Complex),
+  ] = [
+    (c(1.35e154, 4.0e153), c(1.35e154, 4.0e153), c(1.6625e308, 1.08e308)),
+    (c(1.35e154, 4.0e153), c(4.0e153, -1.35e154), c(1.08e308, -1.6625e308)),
+    (c(4.0e153, 1.35e154), c(4.0e153, 1.35e154), c(-1.6625e308, 1.08e308)),
+    (c(1.35e154, -4.0e153), c(1.35e154, -4.0e153), c(1.6625e308, -1.08e308)),
+  ]
+  for (lhs, rhs, expected) in cases {
+    assert_true(c_so_close(lhs * rhs, expected, 1.0e-15))
+    assert_true(c_so_close(rhs * lhs, expected, 1.0e-15))
+  }
+}
+
+///|
+test "multiplication preserves cancellation and small components during overflow" {
+  let cases : ReadOnlyArray[
+    (@complex.Complex, @complex.Complex, @complex.Complex),
+  ] = [
+    (c(0x1.0p512, 0x1.0p512), c(0x1.0p512, 0x1.0p512), c(0.0, pos_inf)),
+    (c(0x1.0p512, 0x1.0p512), c(0x1.0p512, -0x1.0p512), c(pos_inf, 0.0)),
+    (c(-0x1.0p512, 0x1.0p512), c(0x1.0p512, 0x1.0p512), c(neg_inf, 0.0)),
+    (
+      c(0x1.0000002p512, 0x1.0p512),
+      c(0x1.ffffffcp511, 0x1.0p512),
+      c(-0x1.0p970, pos_inf),
+    ),
+    (
+      c(0x1.0000002p512, 0x1.0p512),
+      c(0x1.0p512, -0x1.ffffffcp511),
+      c(pos_inf, 0x1.0p970),
+    ),
+    (
+      c(0x1.0000002p512, 0x1.0p485),
+      c(0x1.ffffffcp511, 0x1.0p485),
+      c(max_val, 0x1.0p998),
+    ),
+    (
+      c(0x1.0000002p512, 0x1.0p485),
+      c(0x1.0p485, -0x1.ffffffcp511),
+      c(0x1.0p998, -max_val),
+    ),
+    (c(0x1.0p1023, min_subnormal), c(2.0, 0.0), c(pos_inf, 0x1.0p-1073)),
+    (c(0x1.0p1023, 0x1.0p-1022), c(0x1.0p1023, 0x1.0p-1022), c(pos_inf, 4.0)),
+    (c(0x1.0p1023, neg_zero), c(2.0, neg_zero), c(pos_inf, neg_zero)),
+  ]
+  for (lhs, rhs, expected) in cases {
+    assert_true(c_alike(lhs * rhs, expected))
+    assert_true(c_alike(rhs * lhs, expected))
+  }
+}
+
+///|
+test "multiplication rounds finite products near the overflow boundary" {
+  let a = 0x1.6edcf166cc3b6p511
+  let b = 0x1.6547192d70891p511
+  let d = 0x1.6547192d70890p511
+  // Both rounded products are finite, but their sum rounds to infinity.
+  // The exact sum is below the overflow midpoint and rounds to max_val.
+  let cases : ReadOnlyArray[
+    (@complex.Complex, @complex.Complex, @complex.Complex),
+  ] = [
+    (c(a, a), c(b, -d), c(max_val, 0x1.0p970)),
+    (c(a, a), c(d, -b), c(max_val, -0x1.0p970)),
+    (c(a, -a), c(-b, -d), c(-max_val, 0x1.0p970)),
+    (c(a, a), c(d, b), c(-0x1.0p970, max_val)),
+  ]
+  for (lhs, rhs, expected) in cases {
+    assert_true(c_alike(lhs * rhs, expected))
+    assert_true(c_alike(rhs * lhs, expected))
+  }
+}
+
+///|
+test "multiplication preserves the direction of rounding at the overflow midpoint" {
+  let a = 0x1.0000002p512
+  let b = 0x1.ffffffcp511
+  // a*b is exactly 2^1024 - 2^970, halfway between max_val and infinity.
+  // Subtracting even the tiniest nonzero product must round to max_val.
+  let cases : ReadOnlyArray[
+    (@complex.Complex, @complex.Complex, @complex.Complex),
+  ] = [
+    (c(a, 1.0), c(b, 1.0), c(max_val, 0x1.0p513)),
+    (c(-a, 1.0), c(b, -1.0), c(-max_val, 0x1.0p513)),
+    (c(a, 1.0), c(1.0, -b), c(0x1.0p513, -max_val)),
+    (c(a, 1.0), c(b, -1.0), c(pos_inf, -0x1.0p486)),
+    (c(a, 0.0), c(b, 0.0), c(pos_inf, 0.0)),
+    (c(a, min_subnormal), c(b, min_subnormal), c(max_val, 0x1.0p-561)),
+  ]
+  for (lhs, rhs, expected) in cases {
+    assert_true(c_alike(lhs * rhs, expected))
+    assert_true(c_alike(rhs * lhs, expected))
+  }
+  // The small product's error has the opposite sign to its leading term.
+  // Losing both to scaling must retain the sign of the leading term.
+  let lhs = c(a, 7.0 * min_subnormal)
+  let rhs = c(b, 1.1)
+  assert_true(alike((lhs * rhs).re, max_val))
+  assert_true(alike((rhs * lhs).re, max_val))
+}
+
+///|
 test "overflow-safe abs and div, C99 Annex G mul and div special cases" {
   // Huge magnitude abs (must not overflow)
   let huge = c(1.0e300, 1.0e300)

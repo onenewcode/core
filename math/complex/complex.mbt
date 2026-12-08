@@ -68,15 +68,23 @@ fn complex_inf() -> Complex {
 }
 
 ///|
+#valtype
+priv struct MantissaExponent(Double, Int32)
+
+///|
+#valtype
+priv struct DoubleDouble(Double, Double)
+
+///|
 /// Splits a finite nonzero `Double` into `(mantissa, exp)` with
 /// `1.0 <= |mantissa| < 2.0` and `x == mantissa * 2^exp`.
-fn split_finite(x : Double) -> (Double, Int32) {
+fn split_finite(x : Double) -> MantissaExponent {
   let ax = x.abs()
   let (nx, extra) = if ax < 0x1.0p-1022 { (x * 0x1.0p54, -54) } else { (x, 0) }
   let bits = nx.reinterpret_as_uint64()
   let exp = ((bits >> 52) & 0x7ffUL).to_int() - 1023 + extra
   let mant = ((bits & 0x800f_ffff_ffff_ffffUL) | 0x3ff0_0000_0000_0000UL).reinterpret_as_double()
-  (mant, exp)
+  MantissaExponent(mant, exp)
 }
 
 ///|
@@ -106,14 +114,14 @@ fn exp_scaled_mul(x : Double, factor : Double, exp_offset : Int32) -> Double {
   let kd = k.to_double()
   let x_red = x - kd * LN2_HI - kd * LN2_LO
   let r = @math.exp(x_red)
-  let (mf, ef) = split_finite(factor)
+  let MantissaExponent(mf, ef) = split_finite(factor)
   @math.scalbn(r * mf, k - exp_offset + ef)
 }
 
 ///|
 /// Exact error-free transformation `a * b = p + err` (Veltkamp-Dekker) for
 /// normal-range inputs `0.5 <= |a|, |b| <= 1.25`.
-fn two_prod_unit(a : Double, b : Double) -> (Double, Double) {
+fn two_prod_unit(a : Double, b : Double) -> DoubleDouble {
   let c = 134217729.0 // 2^27 + 1
   let ta = c * a
   let ah = ta - (ta - a)
@@ -123,16 +131,52 @@ fn two_prod_unit(a : Double, b : Double) -> (Double, Double) {
   let bl = b - bh
   let p = a * b
   let err = ah * bh - p + ah * bl + al * bh + al * bl
-  (p, err)
+  DoubleDouble(p, err)
 }
 
 ///|
 /// Exact error-free transformation `a + b = s + err` (Knuth TwoSum).
-fn two_sum(a : Double, b : Double) -> (Double, Double) {
+fn two_sum(a : Double, b : Double) -> DoubleDouble {
   let s = a + b
   let v = s - a
   let err = a - (s - v) + (b - v)
-  (s, err)
+  DoubleDouble(s, err)
+}
+
+///|
+fn grow_expansion(expansion : Array[Double], x : Double) -> Array[Double] {
+  let result = Array(capacity=expansion.length() + 1)
+  let mut q = x
+  for component in expansion {
+    let DoubleDouble(sum, error) = two_sum(q, component)
+    if error != 0.0 {
+      result.push(error)
+    }
+    q = sum
+  }
+  if q != 0.0 {
+    result.push(q)
+  }
+  result
+}
+
+///|
+fn expansion_sign(expansion : Array[Double]) -> Int32 {
+  let mut largest = 0.0
+  for component in expansion {
+    if component.abs() > largest {
+      largest = component.abs()
+    }
+  }
+  // `grow_expansion` keeps non-overlapping components from low to high, so
+  // the last nonzero component determines the sign of the exact sum.
+  if largest == 0.0 {
+    0
+  } else if signbit(expansion[expansion.length() - 1]) {
+    -1
+  } else {
+    1
+  }
 }
 
 ///|
@@ -177,16 +221,119 @@ pub impl Neg for Complex with fn neg(self) {
 }
 
 ///|
-fn mul_slow(
-  a : Double,
-  b : Double,
-  c : Double,
-  d : Double,
-  ac : Double,
-  bd : Double,
-  ad : Double,
-  bc : Double,
-) -> Complex {
+#valtype
+priv struct ScaledProduct(Double, Double, Int32)
+
+///|
+fn mul_scaled_product(a : Double, b : Double) -> ScaledProduct {
+  if a == 0.0 || b == 0.0 {
+    return ScaledProduct(a * b, 0.0, 0)
+  }
+  let MantissaExponent(mantissa_a, exponent_a) = split_finite(a)
+  let MantissaExponent(mantissa_b, exponent_b) = split_finite(b)
+  let DoubleDouble(product, error) = two_prod_unit(
+    mantissa_a * 0.5,
+    mantissa_b * 0.5,
+  )
+  ScaledProduct(product, error, exponent_a + exponent_b + 2)
+}
+
+///|
+fn mul_scaled_sum(a : Double, b : Double, c : Double, d : Double) -> Double {
+  let ScaledProduct(ab, ab_error, ab_exponent) = mul_scaled_product(a, b)
+  let ScaledProduct(cd, cd_error, cd_exponent) = mul_scaled_product(c, d)
+  let exponent = if ab_exponent >= cd_exponent {
+    ab_exponent
+  } else {
+    cd_exponent
+  }
+  let ab_shift = ab_exponent - exponent
+  let cd_shift = cd_exponent - exponent
+  let DoubleDouble(sum, error) = two_sum(
+    @math.scalbn(ab, ab_shift),
+    @math.scalbn(cd, cd_shift),
+  )
+  let correction = error +
+    @math.scalbn(ab_error, ab_shift) +
+    @math.scalbn(cd_error, cd_shift)
+  let scaled_sum = sum + correction
+  let result = @math.scalbn(scaled_sum, exponent)
+  if !result.is_inf() {
+    return result
+  }
+  // Preserve the sticky bits when the exact sum lies on the overflow midpoint
+  // but the double-double correction rounds back to that midpoint. This is
+  // only needed on the exceptional overflow path.
+  if exponent > 1131 {
+    return result
+  }
+  let side = if signbit(scaled_sum) { -1.0 } else { 1.0 }
+  let mut expansion : Array[Double] = Array(capacity=6)
+  let mut lost_sign = 0
+  let ab_scaled = @math.scalbn(ab, ab_shift) * side
+  let cd_scaled = @math.scalbn(cd, cd_shift) * side
+  if ab != 0.0 && ab_scaled == 0.0 {
+    lost_sign = if signbit(ab) { -1 } else { 1 }
+    lost_sign = lost_sign * side.to_int()
+  } else {
+    expansion = grow_expansion(expansion, ab_scaled)
+  }
+  if cd != 0.0 && cd_scaled == 0.0 {
+    lost_sign = if signbit(cd) { -1 } else { 1 }
+    lost_sign = lost_sign * side.to_int()
+  } else {
+    expansion = grow_expansion(expansion, cd_scaled)
+  }
+  let ab_error_scaled = @math.scalbn(ab_error, ab_shift) * side
+  let cd_error_scaled = @math.scalbn(cd_error, cd_shift) * side
+  if !(ab_error != 0.0 && ab_error_scaled == 0.0) {
+    expansion = grow_expansion(expansion, ab_error_scaled)
+  }
+  if !(cd_error != 0.0 && cd_error_scaled == 0.0) {
+    expansion = grow_expansion(expansion, cd_error_scaled)
+  }
+  let threshold_hi = @math.scalbn(1.0, 1024 - exponent)
+  let threshold_lo = @math.scalbn(1.0, 970 - exponent)
+  expansion = grow_expansion(expansion, -threshold_hi)
+  expansion = grow_expansion(expansion, threshold_lo)
+  let cmp = expansion_sign(expansion)
+  if cmp > 0 || (cmp == 0 && lost_sign >= 0) {
+    result
+  } else {
+    copysign(0x1.fffffffffffffp1023, scaled_sum)
+  }
+}
+
+///|
+#inline(never)
+fn mul_slow(lhs : Complex, rhs : Complex) -> Complex {
+  let a = lhs.re
+  let b = lhs.im
+  let c = rhs.re
+  let d = rhs.im
+  let ac = a * c
+  let bd = b * d
+  let ad = a * d
+  let bc = b * c
+  let x = ac - bd
+  let y = ad + bc
+  if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() {
+    return {
+      re: if !x.is_finite() {
+        mul_scaled_sum(a, c, -b, d)
+      } else {
+        x
+      },
+      im: if !y.is_finite() {
+        mul_scaled_sum(a, d, b, c)
+      } else {
+        ad + bc
+      },
+    }
+  }
+  if !x.is_nan() || !y.is_nan() {
+    return { re: x, im: y, }
+  }
   // Recover infinities that computed as NaN+iNaN per C99 Annex G.5.1.
   let mut a = a
   let mut b = b
@@ -249,10 +396,12 @@ pub impl Mul for Complex with fn mul(self, other) {
   let bc = b * c
   let x = ac - bd
   let y = ad + bc
-  if x.is_nan() && y.is_nan() {
-    return mul_slow(a, b, c, d, ac, bd, ad, bc)
+  if x.reinterpret_as_uint64() << 1 < 0xffe0_0000_0000_0000UL &&
+    y.reinterpret_as_uint64() << 1 < 0xffe0_0000_0000_0000UL {
+    { re: x, im: y, }
+  } else {
+    mul_slow(self, other)
   }
-  { re: x, im: y, }
 }
 
 ///|

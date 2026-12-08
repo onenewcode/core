@@ -71,13 +71,13 @@ fn log_abs(re : Double, im : Double) -> Double {
   if hi >= 0.5 && hi <= 1.25 {
     // Near the unit circle, evaluate `hi^2 + lo^2 - 1` with 106-bit squaring
     // so `sq - 1.0` is exact by Sterbenz's lemma.
-    let (h2, h2_err) = two_prod_unit(hi, hi)
-    let (l2, l2_err) = if lo >= 0x1.0p-500 {
+    let DoubleDouble(h2, h2_err) = two_prod_unit(hi, hi)
+    let DoubleDouble(l2, l2_err) = if lo >= 0x1.0p-500 {
       two_prod_unit(lo, lo)
     } else {
-      (lo * lo, 0.0)
+      DoubleDouble(lo * lo, 0.0)
     }
-    let (sq, sq_err) = two_sum(h2, l2)
+    let DoubleDouble(sq, sq_err) = two_sum(h2, l2)
     if sq >= 0.5 && sq <= 1.5 {
       let diff = sq - 1.0 + (sq_err + h2_err + l2_err)
       if diff > -0.5 {
